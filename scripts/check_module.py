@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 from pathlib import Path
 
 MANIFEST = "manifest.json"
@@ -13,7 +14,9 @@ ENTRY = "main.js"
 MANIFEST_BYTES = 64 << 10
 ENTRY_BYTES = 4 << 20
 LINE_CHARS = 1000
-API_VERSION = 1
+API_VERSIONS = (1, 2)
+DYNAMIC_HOST_MODES = ("discovered", "script")
+DYNAMIC_HOST_MAX = 8
 ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 VERSION_PATTERN = re.compile(r"^\d+\.\d+\.\d+$")
 CAPABILITIES = {
@@ -24,6 +27,108 @@ CAPABILITIES = {
 
 def string_list(value) -> bool:
     return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def static_hosts_allow(patterns: list[str], host: str) -> bool:
+    host = host.lower().rstrip(".")
+    if host == "":
+        return False
+    for pattern in patterns:
+        pattern = pattern.lower().rstrip(".")
+        if pattern.startswith("*") and pattern[1:].startswith(".") and host.endswith(pattern[1:]) and len(host) > len(pattern[1:]):
+            return True
+        if pattern != "" and pattern == host:
+            return True
+    return False
+
+
+def static_hosts_cover_pattern(patterns: list[str], source: str) -> bool:
+    if source.startswith("*"):
+        suffix = source[1:]
+        if not suffix.startswith(".") or len(suffix) <= 1 or "*" in suffix:
+            return False
+        for pattern in patterns:
+            pattern = pattern.lower().rstrip(".")
+            if pattern.startswith("*") and pattern[1:].startswith("."):
+                host_suffix = pattern[1:]
+                if suffix == host_suffix or suffix.endswith(host_suffix):
+                    return True
+        return False
+    return "*" not in source and static_hosts_allow(patterns, source)
+
+
+def dynamic_source_problem(source: str, hosts: list[str], https_only: bool) -> str | None:
+    trimmed = source.strip()
+    if trimmed == "":
+        return "dynamicHosts.sources 包含空项"
+    if "://" in trimmed:
+        try:
+            parsed = urllib.parse.urlsplit(trimmed)
+            port = parsed.port
+        except ValueError:
+            return f"dynamicHosts.sources 地址无效：{source}"
+        if parsed.username or parsed.password or not parsed.hostname or parsed.query or parsed.fragment:
+            return f"dynamicHosts.sources 地址无效：{source}"
+        scheme = parsed.scheme.lower()
+        if scheme not in ("http", "https") or (https_only and scheme != "https"):
+            return f"dynamicHosts.sources 协议不允许：{source}"
+        host = parsed.hostname.lower().rstrip(".")
+        if not static_hosts_allow(hosts, host):
+            return f"dynamicHosts.sources 中的 {host} 须同时声明在 hosts 中"
+        if port not in (None, 80, 443) or (port == 443 and scheme != "https") or (port == 80 and scheme != "http"):
+            return f"dynamicHosts.sources 不支持非标准端口：{source}"
+        if any(segment in (".", "..") for segment in parsed.path.split("/")):
+            return f"dynamicHosts.sources 路径无效：{source}"
+        return None
+    pattern = trimmed.lower().rstrip(".")
+    if any(character in pattern for character in "/:?# \t\r\n"):
+        return f"dynamicHosts.sources 格式无效：{source}"
+    if not pattern.startswith("*") and "*" in pattern:
+        return f"dynamicHosts.sources 格式无效：{source}"
+    if not static_hosts_cover_pattern(hosts, pattern):
+        return f"dynamicHosts.sources 中的 {pattern} 须同时声明在 hosts 中"
+    return None
+
+
+def dynamic_hosts_problems(manifest: dict) -> list[str]:
+    config = manifest.get("dynamicHosts")
+    if config is None:
+        return []
+    errors = []
+    if manifest.get("api") != 2:
+        errors.append("dynamicHosts 需要 api 为 2")
+    if not isinstance(config, dict):
+        return errors + ["dynamicHosts 须为对象"]
+    mode = config.get("mode")
+    if not isinstance(mode, str) or mode.strip().lower() not in DYNAMIC_HOST_MODES:
+        errors.append("dynamicHosts.mode 须为 discovered 或 script")
+        mode = ""
+    else:
+        mode = mode.strip().lower()
+    maximum = config.get("max", 0)
+    if type(maximum) is not int or maximum < 0 or maximum > DYNAMIC_HOST_MAX:
+        errors.append(f"dynamicHosts.max 须为 0 到 {DYNAMIC_HOST_MAX} 的整数")
+    https_only = config.get("httpsOnly", True)
+    if not isinstance(https_only, bool):
+        errors.append("dynamicHosts.httpsOnly 须为 true 或 false")
+        https_only = True
+    if "includeSubdomains" in config and not isinstance(config["includeSubdomains"], bool):
+        errors.append("dynamicHosts.includeSubdomains 须为 true 或 false")
+    sources = config.get("sources", [])
+    if not string_list(sources):
+        errors.append("dynamicHosts.sources 须为字符串数组")
+        sources = []
+    if mode == "script" and sources:
+        errors.append("dynamicHosts 的 script 模式不能声明 sources")
+    if mode == "discovered" and not sources:
+        errors.append("dynamicHosts 的 discovered 模式须声明至少一个 sources")
+    hosts = manifest.get("hosts", [])
+    if string_list(hosts):
+        for source in sources:
+            problem = dynamic_source_problem(source, hosts, https_only)
+            if problem is not None:
+                errors.append(problem)
+    return errors
 
 
 def manifest_problems(manifest: dict, repo: str | None, tag: str | None) -> list[str]:
@@ -44,13 +149,15 @@ def manifest_problems(manifest: dict, repo: str | None, tag: str | None) -> list
         errors.append("description 须为字符串")
     if manifest.get("runtime") != "js":
         errors.append("runtime 须为 js")
-    if manifest.get("api") != API_VERSION:
-        errors.append(f"api 须为 {API_VERSION}")
+    api = manifest.get("api")
+    if type(api) is not int or api not in API_VERSIONS:
+        errors.append("api 须为 " + " 或 ".join(str(version) for version in API_VERSIONS))
     if not isinstance(manifest.get("adult"), bool):
         errors.append("adult 须为 true 或 false")
     for field in ("hosts", "aliases", "hostSuffixes", "mediaAuthPaths"):
         if field in manifest and not string_list(manifest[field]):
             errors.append(f"{field} 须为字符串数组")
+    errors += dynamic_hosts_problems(manifest)
     capabilities = manifest.get("capabilities", [])
     if not string_list(capabilities):
         errors.append("capabilities 须为字符串数组")
