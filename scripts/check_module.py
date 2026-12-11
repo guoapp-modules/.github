@@ -21,7 +21,7 @@ ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 VERSION_PATTERN = re.compile(r"^\d+\.\d+\.\d+$")
 CAPABILITIES = {
     "search", "account", "suggestions", "recommendations", "danmaku", "devices",
-    "rankings", "seasons", "cover", "metadata", "catalogState", "mediaAuth",
+    "rankings", "seasons", "cover", "coverDecrypt", "metadata", "catalogState", "mediaAuth",
 }
 
 
@@ -165,6 +165,8 @@ def manifest_problems(manifest: dict, repo: str | None, tag: str | None) -> list
     for name in capabilities:
         if name not in CAPABILITIES:
             errors.append(f"未知的能力 {name}")
+    if "coverDecrypt" in capabilities and api != 2:
+        errors.append("coverDecrypt 能力需要 api 为 2")
     paths = manifest.get("mediaAuthPaths", [])
     if string_list(paths):
         if ("mediaAuth" in capabilities) != bool(paths):
